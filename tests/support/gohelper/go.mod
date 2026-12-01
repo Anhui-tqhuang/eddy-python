@@ -3,7 +3,7 @@ module github.com/Anhui-tqhuang/eddy-python/tests/support/gohelper
 go 1.26.0
 
 require (
-	github.com/Anhui-tqhuang/eddy v0.0.0-20261125032158-64a4c1eb2fdb
+	github.com/Anhui-tqhuang/eddy v0.0.0-20261201065615-bc4d944f4f57
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.12.0
 )
