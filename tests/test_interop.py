@@ -16,7 +16,18 @@ from hamcrest import assert_that, equal_to, is_, not_none
 
 import eddy_pg
 
-from .conftest import App, apps, controller, eventually, open_pool, running, scalar
+from .conftest import (
+    App,
+    Note,
+    apps,
+    controller,
+    eventually,
+    notes,
+    open_pool,
+    own_notes,
+    running,
+    scalar,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.interop]
 
@@ -178,6 +189,73 @@ async def test_go_and_python_controllers_share_one_leader_lock(
         await eventually(lambda: ctl2.leading, what="Python to take over")
         await apps.insert(db, App(name="b", image="b:1"))
         await eventually(lambda: _phase(db, "b", "py:b:1"), what="Python to reconcile")
+
+
+async def test_python_task_go_performer(
+    db: eddy_pg.DB, gohelper: Path, database_url: str, schema: str
+) -> None:
+    async with go_controller(gohelper, database_url, schema):
+        async with db.transaction() as tx:
+            await notes.enqueue(tx, Note(n=1, text="from python"))
+        await own_notes.enqueue(db, Note(n=2, text="own queue"))
+        await eventually(lambda: _performed_count(db, "go", 2), what="Go to perform")
+
+    assert_that(
+        await _performed(db, "go"),
+        equal_to([("note", 1, "from python"), ("Own Task", 2, "own queue")]),
+    )
+
+
+async def test_go_task_python_performer(
+    db: eddy_pg.DB, gohelper: Path, database_url: str, schema: str
+) -> None:
+    ctl = controller(db, resync=0)
+    got: list[tuple[str, Note]] = []
+
+    @ctl.perform(notes)
+    async def perform_note(note: Note) -> None:
+        got.append(("note", note))
+
+    @ctl.perform(own_notes)
+    async def perform_own(note: Note) -> None:
+        got.append(("Own Task", note))
+
+    async with running(ctl):
+        await go(gohelper, database_url, schema, "enqueue-task", "note", "1", "from go")
+        await go(gohelper, database_url, schema, "enqueue-task", "own", "2", "own queue")
+        await eventually(lambda: len(got) == 2, what="Python to perform")
+
+    assert_that(
+        sorted(got, key=lambda g: g[1].n),
+        equal_to([("note", Note(n=1, text="from go")), ("Own Task", Note(n=2, text="own queue"))]),
+    )
+
+
+async def test_go_and_python_enqueue_the_same_task_job(
+    db: eddy_pg.DB, gohelper: Path, database_url: str, schema: str
+) -> None:
+    await go(gohelper, database_url, schema, "enqueue-task", "own", "1", "same")
+    await own_notes.enqueue(db, Note(n=1, text="same"))
+    async with db.pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT kind, queue, priority, max_attempts, args, state FROM river_job ORDER BY id"
+        )
+        by_go, by_python = await cur.fetchall()
+
+    assert_that(by_go[0], equal_to("eddy.task"))
+    assert_that(by_python, equal_to(by_go))
+
+
+async def _performed_count(db: eddy_pg.DB, by: str, want: int) -> bool:
+    return await scalar(db, "SELECT count(*) FROM performed WHERE by = %s", (by,)) == want
+
+
+async def _performed(db: eddy_pg.DB, by: str) -> list[tuple[object, ...]]:
+    async with db.pool.connection() as conn:
+        cur = await conn.execute(
+            "SELECT task, n, text FROM performed WHERE by = %s ORDER BY n", (by,)
+        )
+        return await cur.fetchall()
 
 
 async def _phase(db: eddy_pg.DB, name: str, phase: str) -> bool:

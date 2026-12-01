@@ -38,6 +38,7 @@ CREATE TABLE apps (
     reconcile_error text,
     reconciled_at timestamptz);
 CREATE TABLE torn (by text, name text, image text, phase text, created_at timestamptz);
+CREATE TABLE performed (by text, task text, n int, text text);
 """
 
 
@@ -54,6 +55,18 @@ class App(BaseModel):
 
 
 apps = eddy_pg.Table(App, "apps")
+
+
+class Note(BaseModel):
+    """A task's payload; mirrors the note struct in tests/support/gohelper."""
+
+    n: int
+    text: str = ""
+
+
+notes = eddy_pg.Task("note", Note)
+# Declared the same way in tests/support/gohelper.
+own_notes = eddy_pg.Task("Own Task", Note, max_workers=2, priority=3, attempts=5)
 
 
 @pytest.fixture(scope="session")

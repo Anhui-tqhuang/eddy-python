@@ -1,4 +1,4 @@
-"""The controller: leader election and the loop that works reconciles."""
+"""The controller: leader election and the loop that works reconciles and tasks."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from ._errors import NotFound, Permanent, Retry
 from ._kind import Kind, Ref, Settings, fnv64a_signed, queue_for
 from ._river import MAX_ERROR_LEN, Job, NewJob
 from ._table import Table
+from ._task import Task
 
 log = logging.getLogger("eddy_pg")
 
@@ -33,8 +34,8 @@ _attempt: contextvars.ContextVar[int] = contextvars.ContextVar("eddy_attempt", d
 
 
 def attempt() -> int:
-    """The attempt number (1 for the first try) of the reconcile running in
-    this task, or 0 outside one."""
+    """The attempt number (1 for the first try) of the reconcile or eddy task
+    running in this asyncio task, or 0 outside one."""
     return _attempt.get()
 
 
@@ -50,11 +51,22 @@ class UnknownKind(Exception):
     ahead of a rollout are not lost."""
 
 
+class UnknownTask(Exception):
+    """A task has no performer here. It is retried, so tasks enqueued ahead
+    of a rollout are not lost."""
+
+
 @dataclass(slots=True)
 class _TableReg[M: BaseModel]:
     table: Table[M]
     reconcile: Callable[[M], Awaitable[M | None]] | None = None
     teardown: Callable[[M], Awaitable[None]] | None = None
+
+
+@dataclass(slots=True)
+class _TaskReg:
+    task: Task[Any]
+    perform: Callable[[Any], Awaitable[None]]
 
 
 @dataclass(slots=True)
@@ -137,6 +149,7 @@ class Controller:
 
         self._tables: dict[str, _TableReg[Any]] = {}
         self._kinds: dict[str, _KindReg] = {}
+        self._tasks: dict[str, _TaskReg] = {}
         self._middleware: list[Middleware] = []
         self._on_leadership: list[Callable[[bool], None]] = []
 
@@ -218,6 +231,23 @@ class Controller:
 
         return register
 
+    def perform[T, F: Callable[..., Awaitable[Any]]](self, task: Task[T]) -> Callable[[F], F]:
+        """Register what performs a task: ``async def f(payload: T) -> None``.
+        It gets the payload the task was enqueued with. Raising tries again
+        after the task's backoff, until its attempts are used; Permanent gives
+        up at once, and Retry waits without using an attempt. Middleware does
+        not wrap tasks."""
+
+        def register(f: F) -> F:
+            if f is None:
+                raise ValueError(f"perform({task.name}): no function")
+            if task.name in self._tasks:
+                raise ValueError(f"perform({task.name}) registered twice")
+            self._tasks[task.name] = _TaskReg(task, f)
+            return f
+
+        return register
+
     def middleware(self, mw: Middleware) -> Middleware:
         """Wrap every reconcile and teardown, for metrics, tracing or logging:
         ``async def mw(ref, call_next): ...; await call_next(ref)``. The first
@@ -248,8 +278,10 @@ class Controller:
         leadership is lost, drain and campaign again. Returns after ``stop``
         once in-flight reconciles have finished or timed out; cancelling the
         task does the same."""
-        if not self._tables and not self._kinds:
-            raise RuntimeError("nothing to reconcile: register with reconcile() or handle()")
+        if not self._tables and not self._kinds and not self._tasks:
+            raise RuntimeError(
+                "nothing to reconcile: register with reconcile(), handle() or perform()"
+            )
         while not self._stop.is_set():
             lock = await self._campaign()
             if lock is None and self._elect:
@@ -354,11 +386,15 @@ class Controller:
         return out
 
     def _queues(self) -> dict[str, int]:
-        """The shared queue plus one per kind declared with max_workers."""
+        """The shared queue plus one per kind or task declared with max_workers."""
         queues = {self._db.queue: self._workers}
         for kind, settings in self._settings().items():
             if settings.max_workers is not None:
                 queues[queue_for(self._db.queue, kind, settings)] = settings.max_workers
+        for name, reg in self._tasks.items():
+            if reg.task.settings.max_workers is not None:
+                queue = _river.task_queue(self._db.queue, name, reg.task.settings)
+                queues[queue] = reg.task.settings.max_workers
         return queues
 
     async def _fetch_loop(self) -> None:
@@ -506,6 +542,9 @@ class Controller:
         await self._db.pool.putconn(conn)
 
     async def _work(self, job: Job) -> None:
+        if job.task is not None:
+            await self._work_task(job, job.task)
+            return
         ref = job.ref
         outcome: Callable[[Conn], Awaitable[Any]]
         try:
@@ -539,6 +578,50 @@ class Controller:
             await self._settle(outcome)
         except Exception:
             log.exception("eddy: recording the outcome of %s failed", ref)
+
+    async def _work_task(self, job: Job, name: str) -> None:
+        reg = self._tasks.get(name)
+        outcome: Callable[[Conn], Awaitable[Any]]
+        try:
+            if reg is None:
+                raise UnknownTask(f"no performer registered for task {name!r}")
+            token = _attempt.set(job.attempt)
+            try:
+                await self._perform(reg, job)
+            finally:
+                _attempt.reset(token)
+            outcome = lambda c: _river.complete(c, job)  # noqa: E731
+        except Retry as r:
+            after = r.after
+            outcome = lambda c: _river.snooze(c, job, after)  # noqa: E731
+        except Permanent as p:
+            log.warning("eddy: task %s (job %d) failed for good: %s", name, job.id, p)
+            message = str(p)
+            outcome = lambda c: _river.cancel(c, job, message)  # noqa: E731
+        except asyncio.CancelledError:
+            # Shut down mid-task: hand the job back without using an attempt.
+            with contextlib.suppress(Exception):
+                await asyncio.shield(self._settle(lambda c: _river.snooze(c, job, 0)))
+            raise
+        except Exception as e:
+            log.warning(
+                "eddy: task %s (job %d) failed (attempt %d): %s", name, job.id, job.attempt, e
+            )
+            message, trace = str(e) or type(e).__name__, traceback.format_exc()
+            # An unknown task waits with River's default backoff, as in Go.
+            delay = reg.task.retry_delay(job.attempt, job.errors) if reg is not None else None
+            outcome = lambda c: _river.fail(c, job, message, trace, delay)  # noqa: E731
+        try:
+            await self._settle(outcome)
+        except Exception:
+            log.exception("eddy: recording the outcome of task %s (job %d) failed", name, job.id)
+
+    async def _perform(self, reg: _TaskReg, job: Job) -> None:
+        try:
+            payload = reg.task.decode(job.payload)
+        except ValidationError as e:
+            raise Permanent(f"decode {reg.task.name} payload: {e}") from e
+        await self._call(reg.perform, payload)
 
     async def _settle(self, outcome: Callable[[Conn], Awaitable[Any]]) -> None:
         async with self._db.pool.connection() as conn:

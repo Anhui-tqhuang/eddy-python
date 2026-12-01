@@ -211,6 +211,39 @@ async with db.transaction() as tx:
 async def reconcile_cluster(cluster_id: UUID) -> None: ...
 ```
 
+## Tasks
+
+A reconcile converges an object, and two writes of one object are one reconcile. Some work is not like that: an email, a usage event, an audit record to deliver. A **task** is a one-off job that carries its own payload, and every one enqueued is performed:
+
+```python
+class Email(BaseModel):
+    to: str
+    subject: str
+
+
+emails = eddy_pg.Task(
+    "email",
+    Email,
+    attempts=10,  # give up after 10 failed attempts (River's default is 25)
+    backoff=(5, 300),  # 5s after the first failure, doubling, at most 5m
+)
+
+async with db.transaction() as tx:
+    ...  # your own writes on tx
+    await emails.enqueue(tx, Email(to="ada@example.com", subject="Welcome"))
+
+
+@ctl.perform(emails)
+async def send_email(email: Email) -> None: ...
+```
+
+- **Enqueued with what it belongs to.** On a `Tx` the task is performed only once the transaction commits, and never when it rolls back. On a `DB` it is enqueued by itself.
+- **What the function does decides what happens next.** Returning is done. An exception is tried again after the task's `backoff` (seconds or `timedelta`s), until its `attempts` are used. `raise eddy_pg.Permanent(...)` gives up at once. `raise eddy_pg.Retry(d)` waits `d` without using an attempt.
+- **`max_workers` and `priority` work on tasks too.** A task with `max_workers=n` gets a queue of its own, `eddy-task-<name>`.
+- **A task with no performer waits.** It is retried like any failure, so tasks enqueued ahead of a rollout are not lost. A payload that does not decode into the task's type is given up on at once.
+- **A controller can perform only tasks**, with no table or kind to reconcile.
+- **Middleware does not wrap tasks**, as in the Go library.
+
 ## Metrics and tracing
 
 Ready-made instrumentation ships as optional extras, so the core depends on neither library. Names and labels match the Go library's, so both look the same in your backend.
@@ -304,6 +337,7 @@ The tables are created from River's own migration files, bundled unmodified, so 
 The two libraries share the job format, the queue names and the leader lock, and the test suite runs them against each other. That allows:
 
 - **A Python API with a Go controller, or the reverse.** Rows written by one are reconciled by the other, including teardowns of deleted rows.
+- **Tasks enqueued by one and performed by the other.** Declare the task with the same name, `attempts`, `backoff`, `priority` and `max_workers` on both sides (`eddy.NewTask` in Go), and give both payload types the same JSON.
 - **Go and Python controller replicas on the same queue.** They compete for one leader lock. Whichever leads must have a reconciler for every kind in use.
 
 For this to work, declare the same table name, kind name, key column and scheduling settings on both sides, and give both models the same columns.

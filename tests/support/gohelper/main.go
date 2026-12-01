@@ -6,6 +6,7 @@
 //	gohelper <database-url> <schema> check
 //	gohelper <database-url> <schema> insert <name> <image>
 //	gohelper <database-url> <schema> delete <id>
+//	gohelper <database-url> <schema> enqueue-task <note|own> <n> <text>
 //	gohelper <database-url> <schema> run
 package main
 
@@ -15,6 +16,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -36,6 +38,19 @@ type App struct {
 }
 
 var apps = eddy.NewTable[App]("apps")
+
+// note mirrors the task payload in the Python tests.
+type note struct {
+	N    int    `json:"n"`
+	Text string `json:"text"`
+}
+
+// The tasks the Python tests declare the same way.
+var (
+	notes    = eddy.NewTask[note]("note")
+	ownNotes = eddy.NewTask[note]("Own Task", eddy.MaxWorkers(2), eddy.Priority(3), eddy.Attempts(5))
+	tasks    = map[string]eddy.Task[note]{"note": notes, "own": ownNotes}
+)
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -94,8 +109,31 @@ func run(args []string) error {
 			return err
 		}
 		return apps.Delete(ctx, db, id)
+	case "enqueue-task":
+		if len(rest) != 3 {
+			return fmt.Errorf("enqueue-task needs <note|own> <n> <text>")
+		}
+		task, ok := tasks[rest[0]]
+		if !ok {
+			return fmt.Errorf("unknown task %q", rest[0])
+		}
+		n, err := strconv.Atoi(rest[1])
+		if err != nil {
+			return err
+		}
+		return task.Enqueue(ctx, db, note{N: n, Text: rest[2]})
 	case "run":
+		perform := func(task eddy.Task[note]) eddy.Option {
+			return eddy.Perform(task, func(ctx context.Context, n note) error {
+				_, err := pool.Exec(ctx,
+					"INSERT INTO performed (by, task, n, text) VALUES ('go', $1, $2, $3)",
+					task.Name(), n.N, n.Text)
+				return err
+			})
+		}
 		return db.Run(ctx,
+			perform(notes),
+			perform(ownNotes),
 			eddy.Reconcile(apps, func(_ context.Context, app *App) error {
 				app.Phase = "go:" + app.Image
 				return nil

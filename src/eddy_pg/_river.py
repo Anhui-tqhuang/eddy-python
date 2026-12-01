@@ -37,6 +37,7 @@ from psycopg.types.json import Jsonb
 from ._kind import Ref, Settings, dumps, fnv64a_signed, queue_for
 
 JOB_KIND = "eddy.reconcile"  # the Go library's job kind
+TASK_KIND = "eddy.task"  # the Go library's job kind for tasks
 MAX_ATTEMPTS = 25  # River's default
 MAX_ATTEMPTED_BY = 100
 MAX_ERROR_LEN = 1024
@@ -62,9 +63,41 @@ class NewJob:
         return dumps(args)
 
 
+def task_queue(base: str, task: str, settings: Settings) -> str:
+    """The queue a task's jobs go to: the base queue, or with max_workers
+    ``<base>-task-<name>``, as the Go library names it."""
+    if settings.max_workers is None:
+        return base
+    return queue_for(base + "-task", task, settings)
+
+
+@dataclass(frozen=True, slots=True)
+class NewTask:
+    """A task to enqueue."""
+
+    task: str
+    payload: str  # JSON text
+    settings: Settings = field(default_factory=Settings)
+    attempts: int | None = None  # None is River's default
+
+    def args(self) -> str:
+        return '{"task":' + dumps(self.task) + ',"payload":' + self.payload + "}"
+
+    def queue(self, base: str) -> str:
+        return task_queue(base, self.task, self.settings)
+
+    @property
+    def priority(self) -> int:
+        return self.settings.priority or 1
+
+    @property
+    def max_attempts(self) -> int:
+        return self.attempts or MAX_ATTEMPTS
+
+
 @dataclass(frozen=True, slots=True)
 class Job:
-    """A job fetched for working."""
+    """A job fetched for working: a reconcile, or a task when ``task`` is set."""
 
     id: int
     kind: str
@@ -73,6 +106,8 @@ class Job:
     attempt: int
     max_attempts: int
     errors: int  # how many failures are recorded so far
+    task: str | None = None  # the task's name, for a task job
+    payload: Any = None  # the task's payload, decoded from JSON
 
     @property
     def ref(self) -> Ref:
@@ -145,18 +180,44 @@ async def insert(
     if not jobs:
         return
     rows = [
-        (j.args(), j.settings.priority or 1, queue_for(base_queue, j.kind, j.settings))
+        (
+            j.args(),
+            JOB_KIND,
+            MAX_ATTEMPTS,
+            j.settings.priority or 1,
+            queue_for(base_queue, j.kind, j.settings),
+        )
         for j in jobs
     ]
+    await _insert_rows(conn, rows)
+
+
+async def insert_tasks(conn: AsyncConnection[Any], base_queue: str, jobs: list[NewTask]) -> None:
+    """Enqueue tasks on ``conn``, inside whatever transaction it is in. Every
+    task is inserted: unlike reconciles, tasks are never merged."""
+    await _insert_rows(
+        conn,
+        [(j.args(), TASK_KIND, j.max_attempts, j.priority, j.queue(base_queue)) for j in jobs],
+    )
+
+
+type _Row = tuple[str, str, int, int, str]  # args, kind, max_attempts, priority, queue
+
+
+async def _insert_rows(conn: AsyncConnection[Any], rows: list[_Row]) -> None:
+    """Insert (args, kind, max_attempts, priority, queue) rows and wake the
+    clients listening on their queues."""
+    if not rows:
+        return
     async with conn.cursor() as cur:
         await cur.executemany(
             "INSERT INTO river_job (args, kind, max_attempts, priority, queue) "
-            f"VALUES (%s::jsonb, '{JOB_KIND}', {MAX_ATTEMPTS}, %s, %s)",
+            "VALUES (%s::jsonb, %s, %s, %s, %s)",
             rows,
         )
         # Wake River clients listening for work, as River's own inserts do.
         # The notification is delivered only if the transaction commits.
-        for queue in {r[2] for r in rows}:
+        for queue in {r[4] for r in rows}:
             await cur.execute(
                 "SELECT pg_notify(current_schema() || '.river_insert', %s)",
                 (dumps({"queue": queue}),),
@@ -170,7 +231,8 @@ async def fetch(conn: AsyncConnection[Any], queue: str, limit: int, client: str)
             f"""
             WITH locked AS (
                 SELECT id FROM river_job
-                WHERE state = 'available' AND queue = %(queue)s AND kind = '{JOB_KIND}'
+                WHERE state = 'available' AND queue = %(queue)s
+                  AND kind IN ('{JOB_KIND}', '{TASK_KIND}')
                   AND scheduled_at <= now()
                 ORDER BY priority, scheduled_at, id
                 LIMIT %(limit)s
@@ -187,23 +249,28 @@ async def fetch(conn: AsyncConnection[Any], queue: str, limit: int, client: str)
                          ELSE j.attempted_by END,
                     %(client)s::text)
             FROM locked WHERE j.id = locked.id
-            RETURNING j.id, j.args, j.attempt, j.max_attempts,
+            RETURNING j.id, j.kind, j.args, j.attempt, j.max_attempts,
                       coalesce(array_length(j.errors, 1), 0) AS errors
             """,
             {"queue": queue, "limit": limit, "client": client},
         )
-        return [
-            Job(
-                id=r["id"],
-                kind=r["args"].get("kind", ""),
-                key=r["args"].get("id"),
-                gone=r["args"].get("gone"),
-                attempt=r["attempt"],
-                max_attempts=r["max_attempts"],
-                errors=r["errors"],
-            )
-            for r in await cur.fetchall()
-        ]
+        return [_job(r) for r in await cur.fetchall()]
+
+
+def _job(r: dict[str, Any]) -> Job:
+    args = r["args"]
+    is_task = r["kind"] == TASK_KIND
+    return Job(
+        id=r["id"],
+        kind="" if is_task else args.get("kind", ""),
+        key=None if is_task else args.get("id"),
+        gone=None if is_task else args.get("gone"),
+        attempt=r["attempt"],
+        max_attempts=r["max_attempts"],
+        errors=r["errors"],
+        task=args.get("task", "") if is_task else None,
+        payload=args.get("payload") if is_task else None,
+    )
 
 
 async def complete(conn: AsyncConnection[Any], job: Job) -> None:
@@ -231,8 +298,15 @@ def retry_delay(errors_so_far: int) -> float:
     return base + base * random.uniform(-0.1, 0.1)
 
 
-async def fail(conn: AsyncConnection[Any], job: Job, error: str, trace: str = "") -> bool:
-    """Record a failed attempt. Returns True when no retry will follow."""
+async def fail(
+    conn: AsyncConnection[Any],
+    job: Job,
+    error: str,
+    trace: str = "",
+    delay: float | None = None,
+) -> bool:
+    """Record a failed attempt, retrying after ``delay`` seconds (River's
+    default backoff when None). Returns True when no retry will follow."""
     final = job.attempt >= job.max_attempts
     if final:
         await conn.execute(
@@ -245,7 +319,11 @@ async def fail(conn: AsyncConnection[Any], job: Job, error: str, trace: str = ""
             "UPDATE river_job SET state = 'retryable', "
             "scheduled_at = now() + make_interval(secs => %s), "
             "errors = array_append(errors, %s::jsonb) WHERE id = %s AND state = 'running'",
-            (retry_delay(job.errors), _attempt_error(job, error, trace), job.id),
+            (
+                retry_delay(job.errors) if delay is None else delay,
+                _attempt_error(job, error, trace),
+                job.id,
+            ),
         )
     return final
 

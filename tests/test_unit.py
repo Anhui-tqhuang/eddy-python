@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Annotated
+from typing import Annotated, Any
 from uuid import UUID
 
 import pytest
@@ -15,6 +15,7 @@ from hamcrest import (
     is_,
     less_than_or_equal_to,
     matches_regexp,
+    none,
     raises,
 )
 from pydantic import BaseModel
@@ -153,3 +154,91 @@ async def test_controller_run_with_nothing_registered_raises() -> None:
 
 def test_attempt_outside_a_reconcile_is_zero() -> None:
     assert_that(eddy_pg.attempt(), equal_to(0))
+
+
+class _Note(BaseModel):
+    """A task's payload in these tests; mirrors the note struct in tests/support/gohelper."""
+
+    n: int
+    text: str = ""
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"name": ""},
+        {"attempts": 0},
+        {"backoff": (0, 1)},
+        {"backoff": (60, 1)},
+        {"backoff": (timedelta(0), timedelta(seconds=1))},
+        {"priority": 5},
+        {"max_workers": 0},
+    ],
+)
+def test_task_declaration_that_cannot_work_raises_value_error(kwargs: dict[str, Any]) -> None:
+    args: dict[str, Any] = {"name": "note"} | kwargs
+    name = args.pop("name")
+    assert_that(calling(eddy_pg.Task).with_args(name, _Note, **args), raises(ValueError))
+
+
+def test_task_backoff_accepts_seconds_and_timedelta() -> None:
+    task = eddy_pg.Task("note", _Note, attempts=3, backoff=(timedelta(seconds=5), 300))
+    assert_that(task.name, equal_to("note"))
+    assert_that(task.attempts, equal_to(3))
+    assert_that(task.backoff, equal_to((5.0, 300.0)))
+    assert_that(eddy_pg.Task("note", _Note).attempts, is_(none()))
+    assert_that(eddy_pg.Task("note", _Note).backoff, is_(none()))
+
+
+def test_task_job_args_match_go_job_format() -> None:
+    task = eddy_pg.Task("note", _Note)
+    job = task.job(_Note(n=1, text="hé"))
+    assert_that(job.args(), equal_to('{"task":"note","payload":{"n":1,"text":"hé"}}'))
+    assert_that(task.decode({"n": 2}), equal_to(_Note(n=2)))
+
+
+def test_task_job_with_defaults_uses_base_queue_and_rivers_defaults() -> None:
+    job = eddy_pg.Task("note", _Note).job(_Note(n=1))
+    assert_that((job.queue("eddy"), job.priority, job.max_attempts), equal_to(("eddy", 1, 25)))
+
+
+# The Go library puts task "Own Task" with MaxWorkers in eddy-task-own_task.
+@pytest.mark.parametrize(
+    ("name", "base", "expected"),
+    [("Own Task", "eddy", "eddy-task-own_task"), ("mail", "jobs", "jobs-task-mail")],
+)
+def test_task_with_max_workers_gets_a_queue_named_as_in_go(
+    name: str, base: str, expected: str
+) -> None:
+    job = eddy_pg.Task(name, _Note, max_workers=2, priority=3, attempts=5).job(_Note(n=1))
+    assert_that((job.queue(base), job.priority, job.max_attempts), equal_to((expected, 3, 5)))
+
+
+# The waits Go's BackoffAfter gives for the same arguments.
+@pytest.mark.parametrize(
+    ("first", "longest", "attempt", "expected"),
+    [
+        (3600, 10800, 1, 3600),
+        (3600, 10800, 2, 7200),
+        (3600, 10800, 3, 10800),
+        (3600, 10800, 50, 10800),
+        (5, 300, 0, 5),
+        (5, 300, 4, 40),
+    ],
+)
+def test_backoff_after_doubles_from_first_up_to_longest(
+    first: float, longest: float, attempt: int, expected: float
+) -> None:
+    assert_that(eddy_pg.backoff_after(first, longest, attempt), equal_to(expected))
+
+
+def test_controller_perform_misuse_raises() -> None:
+    db = eddy_pg.DB(None)  # type: ignore[arg-type]
+    notes = eddy_pg.Task("note", _Note)
+
+    async def f(_: _Note) -> None: ...
+
+    ctl = eddy_pg.Controller(db)
+    ctl.perform(notes)(f)
+    assert_that(calling(ctl.perform(notes)).with_args(f), raises(ValueError))
+    assert_that(calling(eddy_pg.Controller(db).perform(notes)).with_args(None), raises(ValueError))
