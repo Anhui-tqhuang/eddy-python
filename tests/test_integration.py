@@ -15,10 +15,12 @@ from hamcrest import (
     close_to,
     contains_string,
     equal_to,
+    greater_than,
     greater_than_or_equal_to,
     has_length,
     is_,
     less_than,
+    less_than_or_equal_to,
     none,
     not_none,
 )
@@ -1002,6 +1004,27 @@ class TestShortRetries:
         # Past a second of short waits the busy job is snoozed, freeing the
         # only worker; without that budget it would hold it for the timeout.
         assert_that(took, less_than(5.0))
+
+    async def test_retry_zero_does_not_spin_the_worker(self, db: eddy_pg.DB) -> None:
+        spin = eddy_pg.Task("spin", Note)
+        ctl = controller(db)
+        runs = 0
+
+        @ctl.perform(spin)
+        async def perform(_: Note) -> None:
+            nonlocal runs
+            runs += 1
+            raise eddy_pg.Retry(0)
+
+        async with running(ctl):
+            await spin.enqueue(db, Note(n=1))
+            await asyncio.sleep(3)
+
+        # Each pass waited out in the worker costs at least a few tens of
+        # milliseconds of the job's second, so Retry(0) runs a bounded few
+        # times before it is handed back, rather than flat out.
+        assert_that(runs, greater_than(0))
+        assert_that(runs, less_than_or_equal_to(200))
 
 
 async def _timed(start: Awaitable[Any], done: Callable[[], bool]) -> float:

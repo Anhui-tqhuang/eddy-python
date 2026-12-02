@@ -45,6 +45,11 @@ _BUSY_RETRY = 1.0  # seconds before retrying an object another process holds
 # for the job, is snoozed, so a job that retries for ever frees its worker.
 _SHORT_WAIT = 1.0
 
+# The least (seconds) a pass waited out in the worker costs of _SHORT_WAIT,
+# and waits, as the Go library's passFloor: a Retry(0) is "again soon", not
+# "again at once, for ever".
+_PASS_FLOOR = 0.05
+
 type _Outcome = Callable[[Conn], Awaitable[Any]]
 
 
@@ -562,9 +567,14 @@ class Controller:
                     outcome, retry = await self._perform_once(job, job.task)
                 else:
                     outcome, retry = await self._reconcile_once(job)
-                if retry is None or not await self._wait_here(job, retry, left):
+                if retry is None:
                     break
-                left -= retry
+                # Each pass costs at least _PASS_FLOOR of the budget, so a
+                # Retry of nothing (or of a moment) runs a bounded few times.
+                wait = max(retry, _PASS_FLOOR)
+                if not await self._wait_here(job, wait, left):
+                    break
+                left -= wait
         except asyncio.CancelledError:
             # Shut down mid-run: hand the job back without using an attempt.
             with contextlib.suppress(Exception):
