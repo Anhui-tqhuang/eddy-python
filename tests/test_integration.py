@@ -981,6 +981,28 @@ class TestShortRetries:
         assert_that(calls, equal_to(1))
         assert_that(await job_count(db, "state = 'scheduled' AND attempt = 0"), equal_to(1))
 
+    async def test_retrying_for_ever_does_not_keep_the_worker(self, db: eddy_pg.DB) -> None:
+        busy, other = eddy_pg.Task("busy", Note), eddy_pg.Task("other", Note)
+        ctl = controller(db, workers=1)
+        done: list[int] = []
+
+        @ctl.perform(busy)
+        async def perform_busy(_: Note) -> None:
+            raise eddy_pg.Retry(0.01)
+
+        @ctl.perform(other)
+        async def perform_other(note: Note) -> None:
+            done.append(note.n)
+
+        async with running(ctl):
+            await busy.enqueue(db, Note(n=1))
+            await eventually(lambda: _jobs(db, "state = 'running'", 1))
+            took = await _timed(other.enqueue(db, Note(n=2)), lambda: done == [2])
+
+        # Past a second of short waits the busy job is snoozed, freeing the
+        # only worker; without that budget it would hold it for the timeout.
+        assert_that(took, less_than(5.0))
+
 
 async def _timed(start: Awaitable[Any], done: Callable[[], bool]) -> float:
     """Seconds from awaiting ``start`` until ``done()``."""

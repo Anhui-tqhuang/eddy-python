@@ -40,8 +40,9 @@ def attempt() -> int:
 
 
 _BUSY_RETRY = 1.0  # seconds before retrying an object another process holds
-# The longest Retry (seconds) a worker waits out itself, as the Go library's
-# shortWait; longer ones are snoozed.
+# The most (seconds) a worker waits out of one job's Retries itself, as the
+# Go library's shortWait: a longer Retry, or one past what is left of this
+# for the job, is snoozed, so a job that retries for ever frees its worker.
 _SHORT_WAIT = 1.0
 
 type _Outcome = Callable[[Conn], Awaitable[Any]]
@@ -123,10 +124,7 @@ class Controller:
             max_workers run on top of that, each in its own queue.
         resync: seconds between re-checks of every row of each reconciled
             table; 0 turns it off.
-        reconcile_timeout: bound on one reconcile or teardown call. A Retry
-            of at most a second is waited out in the worker, the object's lock
-            given back meanwhile, for up to this long in all; past that, or
-            for a longer Retry, the job is snoozed.
+        reconcile_timeout: bound on one reconcile or teardown call.
         shutdown_timeout: how long ``run`` waits for in-flight reconciles when
             it stops or loses leadership, before cancelling them.
         elect: False skips leader election, for exactly one replica or tests.
@@ -557,15 +555,16 @@ class Controller:
         """Work one job: run it, run it again here while it asks for a short
         Retry, then record how it ended."""
         what = f"task {job.task} (job {job.id})" if job.task is not None else str(job.ref)
-        deadline = asyncio.get_running_loop().time() + self._timeout
+        left = _SHORT_WAIT
         try:
             while True:
                 if job.task is not None:
                     outcome, retry = await self._perform_once(job, job.task)
                 else:
                     outcome, retry = await self._reconcile_once(job)
-                if retry is None or not await self._wait_here(job, retry, deadline):
+                if retry is None or not await self._wait_here(job, retry, left):
                     break
+                left -= retry
         except asyncio.CancelledError:
             # Shut down mid-run: hand the job back without using an attempt.
             with contextlib.suppress(Exception):
@@ -576,16 +575,15 @@ class Controller:
         except Exception:
             log.exception("eddy: recording the outcome of %s failed", what)
 
-    async def _wait_here(self, job: Job, after: float, deadline: float) -> bool:
+    async def _wait_here(self, job: Job, after: float, left: float) -> bool:
         """Wait out a short Retry in the worker, the object's lock given back
         meanwhile, rather than snooze: a snoozed job is made runnable and
         fetched only on the queue's next polls, so a retry of a moment would
         wait up to two poll intervals. True when it waited and the work is to
-        run again; False to snooze as usual: the wait is long, would run past
-        the job's time, another job for the object waits (it carries on), or
-        the controller is stopping."""
-        loop = asyncio.get_running_loop()
-        if after > _SHORT_WAIT or loop.time() + after > deadline or self._halt.is_set():
+        run again; False to snooze as usual: the wait is more than what is
+        ``left`` of the job's short waits, another job for the object waits
+        (it carries on), or the controller is stopping."""
+        if after > left or self._halt.is_set():
             return False
         if job.task is None:
             try:
