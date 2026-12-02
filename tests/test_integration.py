@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 from uuid import UUID, uuid4
 
@@ -16,6 +18,7 @@ from hamcrest import (
     greater_than_or_equal_to,
     has_length,
     is_,
+    less_than,
     none,
     not_none,
 )
@@ -305,7 +308,8 @@ class TestOutcomes:
             await eventually(lambda: _jobs(db, "state = 'completed'", 1))
 
         assert_that(attempts, equal_to([1, 1]))
-        assert_that(await scalar(db, "SELECT metadata->>'snoozes' FROM river_job"), equal_to("1"))
+        # A short Retry is waited out in the worker: the job is never snoozed.
+        assert_that(await scalar(db, "SELECT metadata->>'snoozes' FROM river_job"), is_(none()))
 
     async def test_permanent_error_cancels_without_retry(self, db: eddy_pg.DB) -> None:
         kind = eddy_pg.Kind("team", int)
@@ -837,6 +841,156 @@ class TestMiddlewareAndLeadership:
         await task
 
         assert_that(await job_count(db, "state = 'scheduled' AND attempt = 0"), equal_to(1))
+
+
+# A short Retry is not held to the queue's polling: five Retry(10 ms) of one
+# object, at the default poll interval, take well under 2 s, not five polls.
+_DEFAULT_POLL = 1.0
+_SHORT_RETRIES = 5
+
+
+class TestShortRetries:
+    async def test_kind_short_retries_are_not_held_to_polling(self, db: eddy_pg.DB) -> None:
+        kind = eddy_pg.Kind("short", str)
+        ctl = controller(db, poll_interval=_DEFAULT_POLL)
+        attempts: list[int] = []
+
+        @ctl.handle(kind)
+        async def handle(_: str) -> None:
+            attempts.append(eddy_pg.attempt())
+            if len(attempts) <= _SHORT_RETRIES:
+                raise eddy_pg.Retry(0.01)
+
+        async with running(ctl):
+            took = await _timed(db.enqueue(kind.of("one")), lambda: len(attempts) > _SHORT_RETRIES)
+            await eventually(lambda: _jobs(db, "state = 'completed'", 1))
+
+        assert_that(took, less_than(2.0))
+        assert_that(attempts, equal_to([1] * (_SHORT_RETRIES + 1)))
+
+    async def test_table_short_retries_are_not_held_to_polling(self, db: eddy_pg.DB) -> None:
+        ctl = controller(db, poll_interval=_DEFAULT_POLL)
+        attempts: list[int] = []
+
+        @ctl.reconcile(apps)
+        async def reconcile_app(app: App) -> None:
+            attempts.append(eddy_pg.attempt())
+            if len(attempts) <= _SHORT_RETRIES:
+                raise eddy_pg.Retry(0.01)
+            app.phase = "ready"
+
+        async with running(ctl):
+            insert = apps.insert(db, App(name="short", image="s:1"))
+            took = await _timed(insert, lambda: len(attempts) > _SHORT_RETRIES)
+            await eventually(lambda: _jobs(db, "state = 'completed'", 1))
+
+        assert_that(took, less_than(2.0))
+        assert_that(attempts, equal_to([1] * (_SHORT_RETRIES + 1)))
+
+    async def test_task_short_retries_are_not_held_to_polling(self, db: eddy_pg.DB) -> None:
+        ctl = controller(db, poll_interval=_DEFAULT_POLL)
+        attempts: list[int] = []
+
+        @ctl.perform(notes)
+        async def perform(_: Note) -> None:
+            attempts.append(eddy_pg.attempt())
+            if len(attempts) <= _SHORT_RETRIES:
+                raise eddy_pg.Retry(0.01)
+
+        async with running(ctl):
+            enqueue = notes.enqueue(db, Note(n=1))
+            took = await _timed(enqueue, lambda: len(attempts) > _SHORT_RETRIES)
+            await eventually(lambda: _jobs(db, "kind = 'eddy.task' AND state = 'completed'", 1))
+
+        assert_that(took, less_than(2.0))
+        assert_that(attempts, equal_to([1] * (_SHORT_RETRIES + 1)))
+
+    async def test_long_retry_is_snoozed(self, db: eddy_pg.DB) -> None:
+        kind = eddy_pg.Kind("long", int)
+        ctl = controller(db)
+
+        @ctl.handle(kind)
+        async def handle(_: int) -> None:
+            raise eddy_pg.Retry(30)
+
+        async with running(ctl):
+            await db.enqueue(kind.of(1))
+            await eventually(lambda: _jobs(db, "state = 'scheduled' AND attempt = 0", 1))
+
+        assert_that(await scalar(db, "SELECT metadata->>'snoozes' FROM river_job"), equal_to("1"))
+
+    async def test_short_retry_gives_way_to_a_waiting_job(self, db: eddy_pg.DB) -> None:
+        kind = eddy_pg.Kind("short", int)
+        ctl = controller(db)
+        calls = 0
+
+        @ctl.handle(kind)
+        async def handle(i: int) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await db.enqueue(kind.of(i))  # a write while this run is on
+                raise eddy_pg.Retry(0.5)
+
+        async with running(ctl):
+            await db.enqueue(kind.of(1))
+            await eventually(lambda: _jobs(db, "state = 'completed'", 2))
+
+        assert_that(calls, equal_to(2))
+
+    async def test_short_retry_waits_without_the_object_lock(self, db: eddy_pg.DB) -> None:
+        kind = eddy_pg.Kind("short", int)
+        ctl = controller(db, object_locks=True)
+        calls = 0
+
+        @ctl.handle(kind)
+        async def handle(_: int) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise eddy_pg.Retry(0.8)
+
+        held = (
+            "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database "
+            "WHERE l.locktype = 'advisory' AND d.datname = current_database()"
+        )
+        async with running(ctl):
+            await db.enqueue(kind.of(1))
+            await eventually(lambda: calls == 1)
+            await asyncio.sleep(0.2)
+            during = await scalar(db, held)
+            await eventually(lambda: _jobs(db, "state = 'completed'", 1))
+
+        assert_that(during, equal_to(0))
+        assert_that(calls, equal_to(2))
+
+    async def test_stopping_during_a_short_retry_hands_the_job_back(self, db: eddy_pg.DB) -> None:
+        ctl = controller(db)
+        calls = 0
+
+        @ctl.perform(notes)
+        async def perform(_: Note) -> None:
+            nonlocal calls
+            calls += 1
+            raise eddy_pg.Retry(0.9)
+
+        async with running(ctl):
+            await notes.enqueue(db, Note(n=1))
+            await eventually(lambda: calls == 1)
+
+        assert_that(calls, equal_to(1))
+        assert_that(await job_count(db, "state = 'scheduled' AND attempt = 0"), equal_to(1))
+
+
+async def _timed(start: Awaitable[Any], done: Callable[[], bool]) -> float:
+    """Seconds from awaiting ``start`` until ``done()``."""
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    await start
+    await eventually(done, what="the runs")
+    took = loop.time() - began
+    logging.getLogger(__name__).info("short retries took %.3f s", took)
+    return took
 
 
 async def _noop(_: Any) -> None: ...

@@ -19,7 +19,7 @@ from pydantic import BaseModel, ValidationError
 from . import _river
 from ._db import DB, Conn
 from ._errors import NotFound, Permanent, Retry
-from ._kind import Kind, Ref, Settings, fnv64a_signed, queue_for
+from ._kind import Kind, Ref, Settings, dumps, fnv64a_signed, queue_for
 from ._river import MAX_ERROR_LEN, Job, NewJob
 from ._table import Table
 from ._task import Task
@@ -40,6 +40,11 @@ def attempt() -> int:
 
 
 _BUSY_RETRY = 1.0  # seconds before retrying an object another process holds
+# The longest Retry (seconds) a worker waits out itself, as the Go library's
+# shortWait; longer ones are snoozed.
+_SHORT_WAIT = 1.0
+
+type _Outcome = Callable[[Conn], Awaitable[Any]]
 
 
 class _Busy(Exception):
@@ -118,7 +123,10 @@ class Controller:
             max_workers run on top of that, each in its own queue.
         resync: seconds between re-checks of every row of each reconciled
             table; 0 turns it off.
-        reconcile_timeout: bound on one reconcile or teardown call.
+        reconcile_timeout: bound on one reconcile or teardown call. A Retry
+            of at most a second is waited out in the worker, the object's lock
+            given back meanwhile, for up to this long in all; past that, or
+            for a longer Retry, the job is snoozed.
         shutdown_timeout: how long ``run`` waits for in-flight reconciles when
             it stops or loses leadership, before cancelling them.
         elect: False skips leader election, for exactly one replica or tests.
@@ -156,6 +164,8 @@ class Controller:
         self._leading = False
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
+        self._halt = asyncio.Event()  # set while not leading: no waiting in workers
+        self._halt.set()
         self._running: dict[str, set[asyncio.Task[None]]] = {}
         self._locks: dict[str, tuple[asyncio.Lock, int]] = {}
         self._client = f"eddy-py-{socket.gethostname()}-{os.getpid()}"
@@ -341,12 +351,14 @@ class Controller:
         ]
         if lock is not None:
             loops.append(asyncio.create_task(self._watch_lock(lock, lost)))
+        self._halt.clear()
         self._set_leading(True)
         log.info("eddy: leading on queue %s", self._db.queue)
         waiters = [asyncio.create_task(self._stop.wait()), asyncio.create_task(lost.wait())]
         try:
             await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            self._halt.set()
             self._set_leading(False)
             for t in [*waiters, *loops]:
                 t.cancel()
@@ -542,11 +554,59 @@ class Controller:
         await self._db.pool.putconn(conn)
 
     async def _work(self, job: Job) -> None:
-        if job.task is not None:
-            await self._work_task(job, job.task)
-            return
+        """Work one job: run it, run it again here while it asks for a short
+        Retry, then record how it ended."""
+        what = f"task {job.task} (job {job.id})" if job.task is not None else str(job.ref)
+        deadline = asyncio.get_running_loop().time() + self._timeout
+        try:
+            while True:
+                if job.task is not None:
+                    outcome, retry = await self._perform_once(job, job.task)
+                else:
+                    outcome, retry = await self._reconcile_once(job)
+                if retry is None or not await self._wait_here(job, retry, deadline):
+                    break
+        except asyncio.CancelledError:
+            # Shut down mid-run: hand the job back without using an attempt.
+            with contextlib.suppress(Exception):
+                await asyncio.shield(self._settle(lambda c: _river.snooze(c, job, 0)))
+            raise
+        try:
+            await self._settle(outcome)
+        except Exception:
+            log.exception("eddy: recording the outcome of %s failed", what)
+
+    async def _wait_here(self, job: Job, after: float, deadline: float) -> bool:
+        """Wait out a short Retry in the worker, the object's lock given back
+        meanwhile, rather than snooze: a snoozed job is made runnable and
+        fetched only on the queue's next polls, so a retry of a moment would
+        wait up to two poll intervals. True when it waited and the work is to
+        run again; False to snooze as usual: the wait is long, would run past
+        the job's time, another job for the object waits (it carries on), or
+        the controller is stopping."""
+        loop = asyncio.get_running_loop()
+        if after > _SHORT_WAIT or loop.time() + after > deadline or self._halt.is_set():
+            return False
+        if job.task is None:
+            try:
+                async with self._db.pool.connection() as conn:
+                    others = await _river.waiting_jobs(
+                        conn, [NewJob(job.kind, dumps(job.key))], except_id=job.id
+                    )
+            except Exception:
+                log.exception("eddy: looking for other jobs of %s failed", job.ref)
+                return False
+            if others:
+                return False
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._halt.wait(), after)
+            return False  # stopping: hand the job back
+        return True
+
+    async def _reconcile_once(self, job: Job) -> tuple[_Outcome, float | None]:
+        """One reconcile of the job's object: how it ended, and the wait it
+        asked for with Retry."""
         ref = job.ref
-        outcome: Callable[[Conn], Awaitable[Any]]
         try:
             async with self._object_lock(ref):
                 token = _attempt.set(job.attempt)
@@ -554,34 +614,26 @@ class Controller:
                     await self._chain(ref, job)
                 finally:
                     _attempt.reset(token)
-            outcome = lambda c: _river.complete(c, job)  # noqa: E731
+            return (lambda c: _river.complete(c, job)), None
         except _Busy:
             # Another process is on this object: look again shortly.
-            outcome = lambda c: _river.snooze(c, job, _BUSY_RETRY)  # noqa: E731
+            return (lambda c: _river.snooze(c, job, _BUSY_RETRY)), None
         except Retry as r:
             after = r.after
-            outcome = lambda c: _river.snooze_or_give_way(c, job, after)  # noqa: E731
+            return (lambda c: _river.snooze_or_give_way(c, job, after)), after
         except Permanent as p:
             log.warning("eddy: reconcile of %s failed for good: %s", ref, p)
             message = str(p)
-            outcome = lambda c: _river.cancel(c, job, message)  # noqa: E731
-        except asyncio.CancelledError:
-            # Shut down mid-reconcile: hand the job back without using an attempt.
-            with contextlib.suppress(Exception):
-                await asyncio.shield(self._settle(lambda c: _river.snooze(c, job, 0)))
-            raise
+            return (lambda c: _river.cancel(c, job, message)), None
         except Exception as e:
             log.warning("eddy: reconcile of %s failed (attempt %d): %s", ref, job.attempt, e)
             message, trace = str(e) or type(e).__name__, traceback.format_exc()
-            outcome = lambda c: _river.fail(c, job, message, trace)  # noqa: E731
-        try:
-            await self._settle(outcome)
-        except Exception:
-            log.exception("eddy: recording the outcome of %s failed", ref)
+            return (lambda c: _river.fail(c, job, message, trace)), None
 
-    async def _work_task(self, job: Job, name: str) -> None:
+    async def _perform_once(self, job: Job, name: str) -> tuple[_Outcome, float | None]:
+        """One attempt at a task: how it ended, and the wait it asked for
+        with Retry."""
         reg = self._tasks.get(name)
-        outcome: Callable[[Conn], Awaitable[Any]]
         try:
             if reg is None:
                 raise UnknownTask(f"no performer registered for task {name!r}")
@@ -590,19 +642,14 @@ class Controller:
                 await self._perform(reg, job)
             finally:
                 _attempt.reset(token)
-            outcome = lambda c: _river.complete(c, job)  # noqa: E731
+            return (lambda c: _river.complete(c, job)), None
         except Retry as r:
             after = r.after
-            outcome = lambda c: _river.snooze(c, job, after)  # noqa: E731
+            return (lambda c: _river.snooze(c, job, after)), after
         except Permanent as p:
             log.warning("eddy: task %s (job %d) failed for good: %s", name, job.id, p)
             message = str(p)
-            outcome = lambda c: _river.cancel(c, job, message)  # noqa: E731
-        except asyncio.CancelledError:
-            # Shut down mid-task: hand the job back without using an attempt.
-            with contextlib.suppress(Exception):
-                await asyncio.shield(self._settle(lambda c: _river.snooze(c, job, 0)))
-            raise
+            return (lambda c: _river.cancel(c, job, message)), None
         except Exception as e:
             log.warning(
                 "eddy: task %s (job %d) failed (attempt %d): %s", name, job.id, job.attempt, e
@@ -610,11 +657,7 @@ class Controller:
             message, trace = str(e) or type(e).__name__, traceback.format_exc()
             # An unknown task waits with River's default backoff, as in Go.
             delay = reg.task.retry_delay(job.attempt, job.errors) if reg is not None else None
-            outcome = lambda c: _river.fail(c, job, message, trace, delay)  # noqa: E731
-        try:
-            await self._settle(outcome)
-        except Exception:
-            log.exception("eddy: recording the outcome of task %s (job %d) failed", name, job.id)
+            return (lambda c: _river.fail(c, job, message, trace, delay)), None
 
     async def _perform(self, reg: _TaskReg, job: Job) -> None:
         try:
