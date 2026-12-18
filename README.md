@@ -189,11 +189,14 @@ Columns are the model's fields, by name. Markers go in `Annotated[...]`:
 Declare how a table is scheduled where you declare it, so the API and the controller agree:
 
 ```python
-reports = eddy_pg.Table(Report, "reports", max_workers=2, priority=3)
+reports = eddy_pg.Table(Report, "reports", max_workers=2, priority=3, timeout=300)
 ```
 
 - **`max_workers`** gives the kind a queue of its own with that many workers, on top of the shared pool sized by `Controller(db, workers=10)`. A slow kind can't crowd out the others.
 - **`priority`** orders kinds that share a queue: 1 (the default) is most urgent, 4 least.
+- **`timeout`** bounds one reconcile of this kind, in seconds or as a timedelta, instead of the controller's `reconcile_timeout`. Only the controller reads it, so jobs are written the same either way.
+
+All three work on `Kind` and `Task` too.
 
 ## Without a table
 
@@ -322,7 +325,7 @@ The tables are created from River's own migration files, bundled unmodified, so 
 |---|---|---|
 | `workers` | 10 | Concurrent reconciles on the shared queue |
 | `resync` | 600 | Seconds between re-checks of every row; 0 turns it off |
-| `reconcile_timeout` | 60 | Seconds allowed for one reconcile or teardown |
+| `reconcile_timeout` | 60 | Seconds allowed for one reconcile or teardown; a kind's `timeout` overrides it |
 | `shutdown_timeout` | 30 | Seconds to drain on stop or lost leadership |
 | `elect` | `True` | `False` skips leader election, for a single replica |
 | `poll_interval` | 1 | Seconds between checks for new work |

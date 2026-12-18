@@ -62,7 +62,10 @@ def test_fnv64a_signed_known_vectors_match_reference() -> None:
     assert_that(fnv64a_signed(b"a"), equal_to(0xAF63DC4C8601EC8C - (1 << 64)))
 
 
-@pytest.mark.parametrize("kwargs", [{"priority": 0}, {"priority": 5}, {"max_workers": 0}])
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"priority": 0}, {"priority": 5}, {"max_workers": 0}, {"timeout": 0}, {"timeout": -1}],
+)
 def test_settings_out_of_range_raises_value_error(kwargs: dict[str, int]) -> None:
     assert_that(calling(Settings).with_args(**kwargs), raises(ValueError))
 
@@ -73,6 +76,16 @@ def test_kind_of_encodes_id_as_json() -> None:
     assert_that(str(eddy_pg.Kind("org").of("acme")), equal_to('org/"acme"'))
     assert_that(str(eddy_pg.Kind("app", UUID).of(uid)), equal_to(f'app/"{uid}"'))
     assert_that(calling(eddy_pg.Kind).with_args(""), raises(ValueError))
+
+
+def test_timeout_accepts_seconds_and_timedelta_on_every_declaration() -> None:
+    assert_that(eddy_pg.Kind("k", timeout=90).settings.timeout, equal_to(90.0))
+    assert_that(
+        eddy_pg.Table(_Row, "rows", timeout=timedelta(minutes=2)).settings.timeout,
+        equal_to(120.0),
+    )
+    assert_that(eddy_pg.Task("t", _Note, timeout=5).settings.timeout, equal_to(5.0))
+    assert_that(eddy_pg.Kind("k").settings.timeout, equal_to(None))
 
 
 def test_retry_accepts_seconds_and_timedelta() -> None:

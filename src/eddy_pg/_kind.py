@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any
 
 from pydantic import TypeAdapter
@@ -17,6 +18,13 @@ MAX_QUEUE_NAME = 64  # River's limit on queue names
 
 _FNV32_OFFSET, _FNV32_PRIME = 0x811C9DC5, 0x01000193
 _FNV64_OFFSET, _FNV64_PRIME = 0xCBF29CE484222325, 0x100000001B3
+
+
+type Seconds = float | timedelta
+
+
+def seconds(value: Seconds) -> float:
+    return value.total_seconds() if isinstance(value, timedelta) else float(value)
 
 
 def fnv32a(data: bytes) -> int:
@@ -41,12 +49,25 @@ class Settings:
 
     priority: int | None = None  # River priority 1-4; None is the default (1)
     max_workers: int | None = None  # size of the kind's own queue; None shares the main one
+    # Seconds one reconcile (or task attempt) may take; None uses the
+    # controller's reconcile_timeout. Only the controller reads it.
+    timeout: float | None = None
 
     def __post_init__(self) -> None:
         if self.priority is not None and not 1 <= self.priority <= 4:
             raise ValueError(f"priority must be between 1 and 4, got {self.priority}")
         if self.max_workers is not None and self.max_workers < 1:
             raise ValueError(f"max_workers must be at least 1, got {self.max_workers}")
+        if self.timeout is not None and self.timeout <= 0:
+            raise ValueError(f"timeout must be positive, got {self.timeout}")
+
+
+def settings_of(priority: int | None, max_workers: int | None, timeout: Seconds | None) -> Settings:
+    return Settings(
+        priority=priority,
+        max_workers=max_workers,
+        timeout=None if timeout is None else seconds(timeout),
+    )
 
 
 def queue_for(base: str, kind: str, settings: Settings) -> str:
@@ -106,11 +127,12 @@ class Kind[ID]:
         *,
         priority: int | None = None,
         max_workers: int | None = None,
+        timeout: Seconds | None = None,
     ) -> None:
         if not name:
             raise ValueError("Kind needs a name")
         self.name = name
-        self.settings = Settings(priority=priority, max_workers=max_workers)
+        self.settings = settings_of(priority, max_workers, timeout)
         self._adapter: TypeAdapter[ID] = TypeAdapter(id_type)
 
     def of(self, id: ID) -> Ref:

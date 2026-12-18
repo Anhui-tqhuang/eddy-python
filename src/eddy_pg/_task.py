@@ -8,20 +8,14 @@ task is a River job of kind ``eddy.task`` with args ``{"task": name,
 
 from __future__ import annotations
 
-from datetime import timedelta
 from typing import Any
 
 from pydantic import TypeAdapter
 
 from . import _river
 from ._db import Session, writing
-from ._kind import Settings, dumps
-
-type Seconds = float | timedelta
-
-
-def _seconds(value: Seconds) -> float:
-    return value.total_seconds() if isinstance(value, timedelta) else float(value)
+from ._kind import Seconds, dumps, settings_of
+from ._kind import seconds as _seconds
 
 
 def backoff_after(first: float, longest: float, attempt: int) -> float:
@@ -59,6 +53,7 @@ class Task[T]:
         max_workers: int | None = None,
         attempts: int | None = None,
         backoff: tuple[Seconds, Seconds] | None = None,
+        timeout: Seconds | None = None,
     ) -> None:
         """
         priority: River priority 1 (the default, most urgent) to 4.
@@ -70,6 +65,8 @@ class Task[T]:
             ``first`` after the first failure, twice as long after each one
             after that, never more than ``longest``. River's default backoff
             when None.
+        timeout: bound on one attempt, in seconds or as a timedelta; the
+            controller's reconcile_timeout when None.
         """
         if not name:
             raise ValueError("Task needs a name")
@@ -84,7 +81,7 @@ class Task[T]:
                 )
             waits = (first, longest)
         self.name = name
-        self.settings = Settings(priority=priority, max_workers=max_workers)
+        self.settings = settings_of(priority, max_workers, timeout)
         self.attempts = attempts
         self.backoff = waits
         self._adapter: TypeAdapter[T] = TypeAdapter(payload_type)

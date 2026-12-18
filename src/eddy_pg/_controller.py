@@ -672,7 +672,7 @@ class Controller:
             payload = reg.task.decode(job.payload)
         except ValidationError as e:
             raise Permanent(f"decode {reg.task.name} payload: {e}") from e
-        await self._call(reg.perform, payload)
+        await self._call(reg.perform, payload, reg.task.settings)
 
     async def _settle(self, outcome: Callable[[Conn], Awaitable[Any]]) -> None:
         async with self._db.pool.connection() as conn:
@@ -687,8 +687,8 @@ class Controller:
             call = _bind(mw, call)
         await call(ref)
 
-    async def _call[T](self, f: Callable[[Any], Awaitable[T]], arg: Any) -> T:
-        async with asyncio.timeout(self._timeout):
+    async def _call[T](self, f: Callable[[Any], Awaitable[T]], arg: Any, settings: Settings) -> T:
+        async with asyncio.timeout(settings.timeout or self._timeout):
             return await f(arg)
 
     async def _dispatch(self, job: Job) -> None:
@@ -702,7 +702,7 @@ class Controller:
             ident = kreg.kind.decode(job.key)
         except ValidationError as e:
             raise Permanent(f"decode {job.kind} id {job.key!r}: {e}") from e
-        await self._call(kreg.handle, ident)
+        await self._call(kreg.handle, ident, kreg.kind.settings)
 
     async def _run_table(self, reg: _TableReg[Any], job: Job) -> None:
         table = reg.table
@@ -711,7 +711,7 @@ class Controller:
                 gone = table.model.model_validate(job.gone)
             except ValidationError as e:
                 raise Permanent(f"decode deleted {job.kind} row: {e}") from e
-            await self._call(reg.teardown, gone)
+            await self._call(reg.teardown, gone, table.settings)
         if reg.reconcile is None:
             return
         # Reconcile whatever row has the key now: usually none after a delete,
@@ -725,7 +725,7 @@ class Controller:
         before = table.status_of(row)
         failure: Exception | None = None
         try:
-            returned = await self._call(reg.reconcile, row)
+            returned = await self._call(reg.reconcile, row, table.settings)
             if returned is not None:
                 row = returned
         except Exception as e:

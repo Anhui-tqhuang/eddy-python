@@ -17,7 +17,7 @@ from pydantic import BaseModel, TypeAdapter
 from . import _river
 from ._db import Conn, Session, reading, writing
 from ._errors import NotFound
-from ._kind import Ref, Settings
+from ._kind import Ref, Seconds, settings_of
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +85,7 @@ class Table[M: BaseModel]:
         kind: str | None = None,
         priority: int | None = None,
         max_workers: int | None = None,
+        timeout: Seconds | None = None,
     ) -> None:
         if not name:
             raise ValueError("Table needs a table name")
@@ -92,7 +93,7 @@ class Table[M: BaseModel]:
         self.name = name
         self.kind = kind or name
         self.key = key
-        self.settings = Settings(priority=priority, max_workers=max_workers)
+        self.settings = settings_of(priority, max_workers, timeout)
 
         self._columns: list[_Column] = []
         for field_name, info in model.model_fields.items():

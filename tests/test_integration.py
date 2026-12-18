@@ -17,8 +17,10 @@ from hamcrest import (
     equal_to,
     greater_than,
     greater_than_or_equal_to,
+    has_item,
     has_length,
     is_,
+    is_not,
     less_than,
     less_than_or_equal_to,
     none,
@@ -489,6 +491,41 @@ class TestScheduling:
             await eventually(lambda: done == 3)
 
         assert_that(peak, equal_to(1))
+
+    async def test_timeout_bounds_one_kind_only(self, db: eddy_pg.DB) -> None:
+        short = eddy_pg.Kind("short", int, timeout=0.1)
+        long = eddy_pg.Kind("long", int)
+        short_task = eddy_pg.Task("short-task", Note, timeout=0.1)
+        await db.enqueue(short.of(1), long.of(1))
+        await short_task.enqueue(db, Note(n=1))
+        ctl = controller(db, reconcile_timeout=60)
+        cut: list[str] = []
+        finished: list[str] = []
+
+        async def wait(name: str, seconds: float) -> None:
+            try:
+                await asyncio.sleep(seconds)
+            except asyncio.CancelledError:
+                cut.append(name)
+                raise
+            finished.append(name)
+
+        @ctl.handle(short)
+        async def handle_short(_: int) -> None:
+            await wait("short", 5)
+
+        @ctl.handle(long)
+        async def handle_long(_: int) -> None:
+            await wait("long", 0.3)
+
+        @ctl.perform(short_task)
+        async def perform_short(_: Note) -> None:
+            await wait("task", 5)
+
+        async with running(ctl):
+            await eventually(lambda: {"short", "task"} <= set(cut) and "long" in finished)
+
+        assert_that(cut, is_not(has_item("long")))
 
 
 class TestObjectLocks:
